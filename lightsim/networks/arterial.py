@@ -168,10 +168,17 @@ def create_arterial_network(
             il_dy = il_to.y - il_from.y
             is_incoming_ew = abs(il_dx) >= abs(il_dy) if (abs(il_dx) + abs(il_dy)) > 0 else True
 
-            for ol in out_links:
-                if il.link_id == ol.link_id:
-                    continue
-                turn_ratio = 1.0 / max(len(out_links), 1)
+            valid_outs = [
+                ol
+                for ol in out_links
+                if ol.link_id != il.link_id
+                and not (
+                    abs(net.nodes[ol.to_node].x - il_from.x) < 1e-6
+                    and abs(net.nodes[ol.to_node].y - il_from.y) < 1e-6
+                )
+            ]
+            for ol in valid_outs:
+                turn_ratio = 1.0 / max(len(valid_outs), 1)
                 mov = net.add_movement(
                     from_link=il.link_id,
                     to_link=ol.link_id,

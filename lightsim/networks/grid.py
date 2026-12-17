@@ -86,6 +86,11 @@ def create_grid_network(
             from_nid = nid(r, c)
             if from_nid not in net.nodes:
                 continue
+            # Only interior signalised nodes originate links here; perimeter
+            # ORIGIN -> SIGNALIZED links are created exclusively in Loop 2,
+            # avoiding 24 ORIGIN -> DESTINATION bypasses and 16 duplicate links.
+            if net.nodes[from_nid].node_type != NodeType.SIGNALIZED:
+                continue
 
             for dr, dc, fwd_dir, rev_dir in directions:
                 nr, nc = r + dr, c + dc
@@ -170,7 +175,7 @@ def create_grid_network(
                 if in_dir == out_dir:
                     # Same direction = through movement
                     n_out_same_dir = sum(1 for _, d in outbound if d == out_dir)
-                    turn_ratio = 1.0 / max(len(outbound), 1)
+                    turn_ratio = 1.0 / max(n_out_same_dir, 1)
                     mov = net.add_movement(
                         from_link=in_lid,
                         to_link=out_lid,
