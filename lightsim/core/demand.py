@@ -84,6 +84,7 @@ class DemandManager:
                 net.kj[cid] * net.lanes[cid] * net.length[cid]
             )
             self._lane_length[cid] = float(net.length[cid] * net.lanes[cid])
+        self._virtual_queue: dict[LinkID, float] = {p.link_id: 0.0 for p in self.profiles}
 
     def get_injection(self, t: float, dt: float, density: np.ndarray) -> np.ndarray:
         """Compute vehicles to inject into source cells.
@@ -98,6 +99,7 @@ class DemandManager:
             Vehicles to add to each cell.
         """
         injection = np.zeros(self.net.n_cells, dtype=FLOAT)
+        net = self.net
         for profile in self.profiles:
             cid = self._source_cells.get(profile.link_id)
             if cid is None:
@@ -108,8 +110,30 @@ class DemandManager:
                 demand_veh = float(self.rng.poisson(mean_veh))
             else:
                 demand_veh = mean_veh
-            # Cap by available space (using pre-computed cell capacity)
-            current_veh = density[cid] * self._lane_length[cid]
+
+            # Combine waiting virtual queue with newly arrived demand
+            queued = self._virtual_queue.get(profile.link_id, 0.0)
+            available = queued + max(0.0, demand_veh)
+
+            # Cap by CTM receiving flow R_0(k_0) * dt and physical cell space
+            k_cur = float(density[cid])
+            r_rate = min(
+                float(net.Q[cid]),
+                float(net.w[cid]) * max(0.0, float(net.kj[cid]) -
+                k_cur),
+            ) * float(net.lanes[cid])
+            r_cap = max(0.0, r_rate) * dt
+
+            current_veh = k_cur * self._lane_length[cid]
             space = max(0.0, self._cell_cap[cid] - current_veh)
-            injection[cid] = min(demand_veh, space)
+            max_inflow = min(r_cap, space)
+
+            injected = min(available, max_inflow)
+            injection[cid] = injected
+            self._virtual_queue[profile.link_id] = max(0.0, available
+            - injected)
         return injection
+
+    def get_total_virtual_queue(self) -> float:
+            """Return total vehicles waiting in virtual origin queues."""
+            return float(sum(self._virtual_queue.values()))
