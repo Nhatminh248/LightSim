@@ -65,11 +65,13 @@ class CTMFlowModel(FlowModel):
     Receiving flow: R(k) = min(Q, w * (kj - k)) * lanes
     """
 
-    def __init__(self) -> None:
+    def __init__(self, fifo_diverge: bool = False) -> None:
+        self.fifo_diverge = fifo_diverge
         self._intra_flow: np.ndarray | None = None
         self._movement_flow: np.ndarray | None = None
         self._merge_totals: np.ndarray | None = None
         self._diverge_totals: np.ndarray | None = None
+        self._fifo_scale: np.ndarray | None = None
 
     def _ensure_buffers(self, net: CompiledNetwork) -> None:
         """Lazy-init reusable buffers on first call or shape change."""
@@ -79,18 +81,19 @@ class CTMFlowModel(FlowModel):
             self._intra_flow = np.zeros(n, dtype=FLOAT)
             self._merge_totals = np.zeros(n, dtype=FLOAT)
             self._diverge_totals = np.zeros(n, dtype=FLOAT)
+            self._fifo_scale = np.ones(n, dtype=FLOAT)
         if self._movement_flow is None or len(self._movement_flow) != m:
             self._movement_flow = np.zeros(m, dtype=FLOAT)
 
     def compute_sending_flow(
         self, density: np.ndarray, net: CompiledNetwork
     ) -> np.ndarray:
-        return np.minimum(net.vf * density, net.Q) * net.lanes
+        return np.maximum(0.0, np.minimum(net.vf * density, net.Q)) * net.lanes
 
     def compute_receiving_flow(
         self, density: np.ndarray, net: CompiledNetwork
     ) -> np.ndarray:
-        return np.minimum(net.Q, net.w * (net.kj - density)) * net.lanes
+        return np.maximum(0.0, np.minimum(net.Q, net.w * (net.kj - density))) * net.lanes
 
     def compute_flow(
         self,
@@ -128,15 +131,18 @@ class CTMFlowModel(FlowModel):
         # Apply signal: zero flow for red movements
         effective_sending = mov_sending * signal_mask
 
-        # Apply capacity factor (start-up lost time ramp)
-        if capacity_factor is not None:
-            effective_sending *= capacity_factor
-
         # Apply turn ratios: each movement gets its share of the upstream flow
         effective_sending *= net.mov_turn_ratio
 
-        # Cap by saturation rate
-        np.minimum(effective_sending, net.mov_sat_rate, out=effective_sending)
+        # Cap by stop-bar saturation rate (modulated by start-up capacity factor)
+        sat_limit = (
+            net.mov_sat_rate * capacity_factor
+            if capacity_factor is not None
+            else net.mov_sat_rate
+        )
+        np.minimum(effective_sending, sat_limit, out=effective_sending)
+
+        desired_sending = effective_sending.copy() if self.fifo_diverge else None
 
         # Merge resolution: scale proportionally if total demand on a to-cell
         # exceeds its receiving capacity (fully vectorized).
@@ -146,6 +152,20 @@ class CTMFlowModel(FlowModel):
         per_mov_merge = np.maximum(merge_totals[net.mov_to_cell], 1e-12)
         merge_scale = np.minimum(1.0, receiving[net.mov_to_cell] / per_mov_merge)
         effective_sending *= merge_scale
+
+        # Optional strict FIFO diverge (Daganzo 1995 Eq. 9b): a downstream
+        # bottleneck on any active branch throttles all sibling branches from
+        # the same upstream cell.
+        if self.fifo_diverge and desired_sending is not None:
+            ratio = np.where(
+                desired_sending > 1e-12,
+                effective_sending / np.maximum(desired_sending, 1e-12),
+                1.0,
+            )
+            fifo_scale = self._fifo_scale
+            fifo_scale[:] = 1.0
+            np.minimum.at(fifo_scale, net.mov_from_cell, ratio)
+            effective_sending = desired_sending * fifo_scale[net.mov_from_cell]
 
         # Diverge resolution: scale if total demand from a from-cell
         # exceeds its sending capacity (fully vectorized).
