@@ -13,20 +13,21 @@ def compute_link_delay(engine: SimulationEngine, link_id: LinkID) -> float:
     cells = engine.net.link_cells[link_id]
     density = engine.state.density[cells]
     vf = engine.net.vf[cells]
+    w = engine.net.w[cells]
+    kj = engine.net.kj[cells]
     length = engine.net.length[cells]
-    lanes = engine.net.lanes[cells]
     Q = engine.net.Q[cells]
 
     # Free-flow travel time
     ff_tt = float((length / vf).sum())
 
-    # Actual: estimate from density
+    # Actual speed from full two-branch FD: q = min(vf*k, Q, w*(kj - k))
     k_crit = Q / vf
-
+    q_cong = np.minimum(Q, w * np.maximum(kj - density, 0.0))
     speed = np.where(
-        density < k_crit,
+        density <= k_crit,
         vf,
-        np.where(density > 1e-9, Q * lanes / (density * lanes + 1e-9), vf),
+        np.where(density > 1e-9, q_cong / np.maximum(density, 1e-9), vf),
     )
     speed = np.maximum(speed, 0.1)  # avoid division by zero
     actual_tt = float((length / speed).sum())
@@ -53,12 +54,17 @@ def compute_mfd(engine: SimulationEngine) -> tuple[float, float]:
     net = engine.net
     density = engine.state.density
     vf = net.vf
+    w = net.w
+    kj = net.kj
     Q = net.Q
     lanes = net.lanes
     length = net.length
 
-    # Flow per cell using triangular FD
-    flow = np.minimum(vf * density, Q) * lanes  # sending flow approximation
+    # Flow per cell using full two-branch FD: min(vf*k, Q, w*(kj - k))
+    flow = np.maximum(
+        0.0,
+        np.minimum(np.minimum(vf * density, Q), w * np.maximum(kj - density, 0.0)),
+    ) * lanes
 
     total_length = float((length * lanes).sum())
     if total_length < 1e-9:

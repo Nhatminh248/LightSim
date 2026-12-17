@@ -33,6 +33,7 @@ class SimState:
     step_count: int = 0
     total_entered: float = 0.0
     total_exited: float = 0.0
+    total_clamped: float = 0.0
 
     def __repr__(self) -> str:
         n_cells = len(self.density) if self.density is not None else 0
@@ -161,8 +162,12 @@ class SimulationEngine:
         vehicles -= sink_flow
         s.total_exited += float(sink_flow.sum())
 
-        # 8. Convert back to density, clamp to [0, kj]
+        # 8. Convert back to density, account for any clamping, then clamp to [0, kj]
         np.divide(vehicles, self._lane_length, out=density)
+        if (density < 0.0).any() or (density > net.kj).any():
+            under = np.maximum(0.0, -density)
+            over = np.maximum(0.0, density - net.kj)
+            s.total_clamped += float(((under + over) * self._lane_length).sum())
         np.maximum(density, 0.0, out=density)
         np.minimum(density, net.kj, out=density)
 
@@ -213,14 +218,16 @@ class SimulationEngine:
         cells = self.net.link_cells[link_id]
         density = self.state.density[cells]
         vf = self.net.vf[cells]
+        w = self.net.w[cells]
+        kj = self.net.kj[cells]
         Q = self.net.Q[cells]
-        lanes = self.net.lanes[cells]
         length = self.net.length[cells]
         k_crit = Q / vf
+        q_cong = np.minimum(Q, w * np.maximum(kj - density, 0.0))
         speed = np.where(
             density <= k_crit,
             vf,
-            np.where(density > 1e-6, Q * lanes / (density * lanes + 1e-6), vf),
+            np.where(density > 1e-9, q_cong / np.maximum(density, 1e-9), vf),
         )
         speed = np.maximum(speed, 0.1)
         total_length = float(length.sum())

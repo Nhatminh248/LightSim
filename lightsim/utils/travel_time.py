@@ -27,16 +27,18 @@ def estimate_link_travel_time(engine: SimulationEngine, link_id: LinkID) -> floa
     cells = net.link_cells[link_id]
     density = engine.state.density[cells]
     vf = net.vf[cells]
+    w = net.w[cells]
+    kj = net.kj[cells]
     Q = net.Q[cells]
-    lanes = net.lanes[cells]
     length = net.length[cells]
 
     k_crit = Q / vf
-    # Speed from triangular FD
+    # Speed from two-branch fundamental diagram: q = min(vf*k, Q, w*(kj - k))
+    q_cong = np.minimum(Q, w * np.maximum(kj - density, 0.0))
     speed = np.where(
         density <= k_crit,
         vf,
-        np.where(density > 1e-9, Q * lanes / (density * lanes + 1e-9), vf),
+        np.where(density > 1e-9, q_cong / np.maximum(density, 1e-9), vf),
     )
     speed = np.maximum(speed, 0.1)
     return float((length / speed).sum())
