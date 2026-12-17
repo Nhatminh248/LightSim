@@ -24,6 +24,8 @@ class SignalState:
     in_all_red: bool = False
     yellow_timer: float = 0.0
     all_red_timer: float = 0.0
+    target_phase_idx: int | None = None
+    prev_phase_idx: int = 0
 
 
 class SignalController(ABC):
@@ -417,11 +419,12 @@ class WebsterController(SignalController):
         for pid in phase_ids:
             max_ratio = 0.0
             for mid in net.phase_movements.get(pid, []):
-                k = density[net.mov_from_cell[mid]]
+                cid = net.mov_from_cell[mid]
+                k = density[cid]
                 sat = net.mov_sat_rate[mid]
-                vf = net.vf[net.mov_from_cell[mid]]
-                flow = k * vf
-                ratio = flow / max(sat, 1e-9)
+                vf = net.vf[cid]
+                flow = min(k * vf, net.Q[cid]) * net.lanes[cid]
+                ratio = min(flow / max(sat, 1e-9), 1.0)
                 max_ratio = max(max_ratio, ratio)
             y_values.append(max(max_ratio, 0.01))
 
@@ -638,7 +641,7 @@ class SignalManager:
             if state.in_all_red:
                 state.all_red_timer += dt
                 # Look up all_red duration from the phase that just ended
-                prev_idx = (state.current_phase_idx - 1) % len(phase_ids)
+                prev_idx = state.prev_phase_idx % len(phase_ids)
                 prev_pid = phase_ids[prev_idx]
                 all_red_dur = self._get_phase_all_red(prev_pid)
                 if state.all_red_timer >= all_red_dur:
@@ -656,10 +659,11 @@ class SignalManager:
                     state.in_yellow = False
                     state.yellow_timer = 0.0
                     # Advance to next phase
-                    desired = self.controller.get_phase_index(
-                        node_id, state, self.net, density
-                    )
-                    state.current_phase_idx = desired % len(phase_ids)
+                    if state.target_phase_idx is not None:
+                        state.current_phase_idx = state.target_phase_idx
+                        state.target_phase_idx = None
+                    else:
+                        state.current_phase_idx = (state.current_phase_idx + 1) % len(phase_ids)
                     state.in_all_red = True
                     state.all_red_timer = 0.0
                 continue
@@ -670,6 +674,8 @@ class SignalManager:
             )
             if desired != state.current_phase_idx:
                 # Trigger yellow
+                state.prev_phase_idx = state.current_phase_idx
+                state.target_phase_idx = desired % len(phase_ids)
                 state.in_yellow = True
                 state.yellow_timer = 0.0
 

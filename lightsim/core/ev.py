@@ -205,6 +205,9 @@ class EVTracker:
         """Check if the signal at ``node_id`` is green for the EV's link."""
         net = self.engine.net
         sm = self.engine.signal_manager
+        sig_state = sm.states.get(node_id)
+        if sig_state is not None and (sig_state.in_yellow or sig_state.in_all_red):
+            return False
 
         # Get current phase at this node
         current_phase_local = sm.get_node_phase(node_id)
