@@ -110,7 +110,9 @@ class TestSpillback:
             DemandProfile(LinkID(0), [0.0], [1.5]),
             DemandProfile(LinkID(2), [0.0], [1.5]),
         ]
-        controller = FixedTimeController({NodeID(0): [60.0, 60.0]})
+        # With physical CTM source cap R_0 = Q * lanes = 1.0 veh/s, a 300 m,
+        # 2-lane link holds 90 veh and needs > 90 s of red to spill back to cell 0.
+        controller = FixedTimeController({NodeID(0): [10.0, 120.0]})
         engine = SimulationEngine(
             network=net, dt=1.0, controller=controller, demand_profiles=heavy_demand,
         )
