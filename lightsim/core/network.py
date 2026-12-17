@@ -338,6 +338,18 @@ class Network:
                         f"Link {lid}, cell {cell.cell_id}: "
                         f"free_flow_speed (vf) must be positive (got {cell.free_flow_speed})"
                     )
+                if cell.wave_speed <= 0:
+                    errors.append(
+                        f"Link {lid}, cell {cell.cell_id}: "
+                        f"wave_speed (w) must be positive (got {cell.wave_speed})"
+                    )
+                if cell.free_flow_speed > 0 and cell.jam_density > 0:
+                    k_crit =  cell.capacity / cell.free_flow_speed
+                    if k_crit >= cell.jam_density:
+                        errors.append(
+                            f"Link {lid}, cell {cell.cell_id}"
+                            f"k_crit ({k_crit: .4f}) must be less than jam_density ({cell.jam_density:.4f})"
+                        )
 
         # Check link endpoints reference existing nodes
         for lid, link in self.links.items():
@@ -365,6 +377,17 @@ class Network:
                     )
             if mov.turn_ratio <= 0 or mov.turn_ratio > 1:
                 errors.append(f"Movement {mid}: turn_ratio {mov.turn_ratio} not in (0,1]")
+
+          # Check that outbound turn ratios from each link sum to 1.0
+            turn_sums: dict[LinkID, float] = {}
+            for mov in self.movements.values():
+                turn_sums[mov.from_link] = turn_sums.get(mov.from_link,
+                0.0) + mov.turn_ratio
+            for lid, total in turn_sums.items():
+                if abs(total - 1.0) > 1e-6:
+                    errors.append(
+                        f"Link {lid}: turn_ratios sum to {total:.4f} (expected 1.0)"
+                    )
 
         # Check phases reference existing movements
         for nid, node in self.nodes.items():
@@ -420,11 +443,12 @@ class Network:
 
         # CFL check
         min_cell_len = (vf * dt).max()
-        violations = length < vf * dt - 1e-9
+        max_speed = np.maximum(vf, w)
+        violations = length < max_speed * dt - 1e-9
         if violations.any():
             bad = np.where(violations)[0]
             raise ValueError(
-                f"CFL violation: cells {bad.tolist()} have length < vf*dt. "
+                f"CFL violation: cells {bad.tolist()} have length < (max_speed * dt).max()"
                 f"Min required: {min_cell_len:.2f} m"
             )
 
