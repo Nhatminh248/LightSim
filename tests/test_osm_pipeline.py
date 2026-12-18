@@ -19,6 +19,7 @@ import lightsim.networks.osm as osm_mod
 from lightsim.core.engine import SimulationEngine
 from lightsim.core.types import NodeType
 from lightsim.networks.osm import (
+    _parse_edge_lanes,
     _parse_lanes,
     _parse_maxspeed,
     from_osm_bbox,
@@ -205,6 +206,64 @@ def test_turn_ratio_conservation_no_boundary_uturn_leak() -> None:
     assert abs(total_gen - accounted) < 1e-11
 
 
+def test_oneway_exit_stays_destination_no_contraflow_link() -> None:
+    """OSM-1: Pure one-way exits (out_deg==0) must become DESTINATION without contraflow links."""
+    G = nx.MultiDiGraph()
+    G.add_node(0, x=0.0, y=0.0)
+    G.add_node(1, x=100.0, y=0.0)
+    G.add_node(2, x=200.0, y=0.0)
+    G.add_edge(0, 1, length=100.0, oneway=True, lanes="3", maxspeed="50")
+    G.add_edge(1, 2, length=100.0, oneway=True, lanes="3", maxspeed="50")
+
+    stats: dict = {}
+    net = from_osm_graph(G, dt=1.0, stats_out=stats)
+    assert net.validate() == []
+    assert stats["links_created"] == 2
+    assert stats["node_counts"]["ORIGIN"] == 1
+    assert stats["node_counts"]["DESTINATION"] == 1
+    assert len(generate_demand(net, rate=0.25)) == 1
+
+
+def test_two_way_lanes_halved_and_directional_tags() -> None:
+    """OSM-2: Two-way OSM lanes tag represents both directions combined."""
+    assert _parse_edge_lanes({"oneway": False, "lanes": "2"}) == (1, False, True)
+    assert _parse_edge_lanes({"oneway": False, "lanes": "4"}) == (2, False, True)
+    assert _parse_edge_lanes({"oneway": True, "lanes": "3"}) == (3, False, False)
+    assert _parse_edge_lanes(
+        {"oneway": False, "lanes": "4", "lanes:forward": "3", "lanes:backward": "1", "reversed": False}
+    ) == (3, False, False)
+    assert _parse_edge_lanes(
+        {"oneway": False, "lanes": "4", "lanes:forward": "3", "lanes:backward": "1", "reversed": True}
+    ) == (1, False, False)
+
+
+def test_boundary_bypass_removed_and_single_phase_downgraded() -> None:
+    """OSM-3 & OSM-4: Drop ORIGIN->DESTINATION bypasses and downgrade 1-phase signals."""
+    G = nx.MultiDiGraph()
+    # Direct boundary-to-boundary bypass edge (10 -> 11) plus collinear 1-axis tagged signal (2)
+    G.add_node(10, x=0.0, y=200.0)
+    G.add_node(11, x=100.0, y=200.0)
+    G.add_edge(10, 11, length=100.0, oneway=True, lanes="2", maxspeed="50")
+
+    G.add_node(1, x=0.0, y=0.0)
+    G.add_node(2, x=100.0, y=0.0, highway="traffic_signals")
+    G.add_node(3, x=200.0, y=0.0)
+    _add_two_way_edge(G, 1, 2, length=100.0, oneway=False, lanes="2", maxspeed="50")
+    _add_two_way_edge(G, 2, 3, length=100.0, oneway=False, lanes="2", maxspeed="50")
+
+    stats: dict = {}
+    net = from_osm_graph(G, dt=1.0, stats_out=stats)
+    assert net.validate() == []
+    assert stats["boundary_bypass_removed"] == 1
+    assert stats["single_phase_downgraded"] == 1
+    assert stats["node_counts"]["SIGNALIZED"] == 0
+    for link in net.links.values():
+        assert not (
+            net.nodes[link.from_node].node_type == NodeType.ORIGIN
+            and net.nodes[link.to_node].node_type == NodeType.DESTINATION
+        )
+
+
 def test_relative_angle_phasing_on_45_degree_tilted_grid() -> None:
     """Tilted 45-degree intersection (with jitter) must pair opposite approaches cleanly."""
     # Mirror HCMC District 1 / District 3 road axes (~45 deg / 135 deg) with realistic jitter
@@ -285,6 +344,13 @@ def test_frozen_graphml_offline_etl_if_present() -> None:
     )
     assert stats["validation_errors"] == 0
     assert net.validate() == []
+    assert stats["links_created"] <= stats["consolidated_edges"]
+    assert stats["two_way_lanes_halved"] > 0
+
+    mov_from = {m.from_link for m in net.movements.values()}
+    for lid, link in net.links.items():
+        if net.nodes[link.to_node].node_type != NodeType.DESTINATION:
+            assert lid in mov_from, f"OSM link {lid} has 0 outbound movements"
 
     demand = generate_demand(net, rate=0.25)
     assert len(demand) > 0
@@ -302,3 +368,61 @@ def test_frozen_graphml_offline_etl_if_present() -> None:
     )
     assert engine.state.total_clamped == pytest.approx(0.0, abs=1e-12)
     assert abs(total_gen - accounted) < 1e-11
+
+
+def test_oneway_exit_stays_destination_no_contraflow_link() -> None:
+    """OSM-1: Pure one-way exits (out_deg==0) must become DESTINATION without contraflow links."""
+    G = nx.MultiDiGraph()
+    G.add_node(0, x=0.0, y=0.0)
+    G.add_node(1, x=100.0, y=0.0)
+    G.add_node(2, x=200.0, y=0.0)
+    G.add_edge(0, 1, length=100.0, oneway=True, lanes="3", maxspeed="50")
+    G.add_edge(1, 2, length=100.0, oneway=True, lanes="3", maxspeed="50")
+
+    stats: dict = {}
+    net = from_osm_graph(G, dt=1.0, stats_out=stats)
+    assert net.validate() == []
+    assert stats["links_created"] == 2
+    assert stats["node_counts"]["ORIGIN"] == 1
+    assert stats["node_counts"]["DESTINATION"] == 1
+    assert len(generate_demand(net, rate=0.25)) == 1
+
+
+def test_two_way_lanes_halved_and_directional_tags() -> None:
+    """OSM-2: Two-way OSM lanes tag represents both directions combined."""
+    assert _parse_edge_lanes({"oneway": False, "lanes": "2"}) == (1, False, True)
+    assert _parse_edge_lanes({"oneway": False, "lanes": "4"}) == (2, False, True)
+    assert _parse_edge_lanes({"oneway": True, "lanes": "3"}) == (3, False, False)
+    assert _parse_edge_lanes(
+        {"oneway": False, "lanes": "4", "lanes:forward": "3", "lanes:backward": "1", "reversed": False}
+    ) == (3, False, False)
+    assert _parse_edge_lanes(
+        {"oneway": False, "lanes": "4", "lanes:forward": "3", "lanes:backward": "1", "reversed": True}
+    ) == (1, False, False)
+
+
+def test_boundary_bypass_removed_and_single_phase_downgraded() -> None:
+    """OSM-3 & OSM-4: Drop ORIGIN->DESTINATION bypasses and downgrade 1-phase signals."""
+    G = nx.MultiDiGraph()
+    # Direct boundary-to-boundary bypass edge (10 -> 11) plus collinear 1-axis tagged signal (2)
+    G.add_node(10, x=0.0, y=200.0)
+    G.add_node(11, x=100.0, y=200.0)
+    G.add_edge(10, 11, length=100.0, oneway=True, lanes="2", maxspeed="50")
+
+    G.add_node(1, x=0.0, y=0.0)
+    G.add_node(2, x=100.0, y=0.0, highway="traffic_signals")
+    G.add_node(3, x=200.0, y=0.0)
+    _add_two_way_edge(G, 1, 2, length=100.0, oneway=False, lanes="2", maxspeed="50")
+    _add_two_way_edge(G, 2, 3, length=100.0, oneway=False, lanes="2", maxspeed="50")
+
+    stats: dict = {}
+    net = from_osm_graph(G, dt=1.0, stats_out=stats)
+    assert net.validate() == []
+    assert stats["boundary_bypass_removed"] == 1
+    assert stats["single_phase_downgraded"] == 1
+    assert stats["node_counts"]["SIGNALIZED"] == 0
+    for link in net.links.values():
+        assert not (
+            net.nodes[link.from_node].node_type == NodeType.ORIGIN
+            and net.nodes[link.to_node].node_type == NodeType.DESTINATION
+        )

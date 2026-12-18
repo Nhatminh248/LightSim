@@ -168,8 +168,12 @@ def _run_controller_benchmark(
         t0 = time.perf_counter()
         if recorder is not None:
             recorder.capture()
+        tts_veh_s = 0.0
         for _ in range(steps):
             engine.step()
+            tts_veh_s += float(
+                engine.get_total_vehicles() + engine.demand_manager.get_total_virtual_queue()
+            )
             if recorder is not None:
                 recorder.capture()
         wall_s = time.perf_counter() - t0
@@ -180,7 +184,15 @@ def _run_controller_benchmark(
         exited = float(engine.state.total_exited)
         clamped = float(engine.state.total_clamped)
         mass_err = abs(total_gen - (vq + in_net + exited))
-        metrics = engine.get_network_metrics()
+
+        # Length-weighted average link speed across the network (m/s)
+        total_len = 0.0
+        weighted_speed = 0.0
+        for lid, link in net.links.items():
+            llen = sum(c.length for c in link.cells)
+            total_len += llen
+            weighted_speed += engine.get_link_speed(lid) * llen
+        avg_speed_mps = weighted_speed / max(total_len, 1e-9)
 
         assert clamped == 0.0, f"Unexpected density clamping in OSM demo ({name}): {clamped}"
         assert mass_err < 1e-10, f"Mass conservation drift in OSM demo ({name}): {mass_err}"
@@ -192,7 +204,8 @@ def _run_controller_benchmark(
             "in_network": round(in_net, 4),
             "virtual_queue": round(vq, 4),
             "residual_load": round(in_net + vq, 4),
-            "avg_speed_mps": round(float(metrics.get("avg_speed", 0.0)), 4),
+            "tts_veh_h": round(tts_veh_s / 3600.0, 4),
+            "avg_speed_mps": round(avg_speed_mps, 4),
             "total_clamped": clamped,
             "mass_conservation_error": mass_err,
             "wall_ms": round(wall_s * 1000.0, 2),
@@ -272,10 +285,23 @@ def plot_osm_etl_topology(
     node_groups = [
         (NodeType.SIGNALIZED, RED, "s", 46, "Signalized (2-phase)"),
         (NodeType.UNSIGNALIZED, SLATE, "o", 30, "Unsignalized"),
-        (NodeType.ORIGIN, AMBER, "^", 38, "Boundary origin/dest"),
+        (NodeType.ORIGIN, AMBER, "^", 38, "Boundary origin"),
+        (NodeType.DESTINATION, BLUE, "v", 34, "Pure sink exit"),
     ]
     for ntype, color, marker, size, label in node_groups:
-        pts = [(n.x - x0, n.y - y0) for n in net.nodes.values() if n.node_type == ntype]
+        if ntype == NodeType.DESTINATION:
+            origin_xy = {
+                (round(n.x, 3), round(n.y, 3))
+                for n in net.nodes.values()
+                if n.node_type == NodeType.ORIGIN
+            }
+            pts = [
+                (n.x - x0, n.y - y0)
+                for n in net.nodes.values()
+                if n.node_type == ntype and (round(n.x, 3), round(n.y, 3)) not in origin_xy
+            ]
+        else:
+            pts = [(n.x - x0, n.y - y0) for n in net.nodes.values() if n.node_type == ntype]
         if pts:
             ax2.scatter(
                 [p[0] for p in pts],

@@ -78,6 +78,41 @@ def _parse_lanes(raw: Any, default: int = 1) -> tuple[int, bool]:
     return default, True
 
 
+def _parse_edge_lanes(edge_data: dict[str, Any], default: int = 1) -> tuple[int, bool, bool]:
+    """Parse directional lane count from an OSM edge attribute dict.
+
+    In OpenStreetMap, ``lanes`` on a two-way road (``oneway=False``) specifies
+    the combined lane count across *both* directions. When OSMnx expands a
+    two-way street into paired directed edges, we check ``lanes:forward`` /
+    ``lanes:backward`` first and otherwise halve ``lanes`` (``max(1, n // 2)``)
+    to avoid doubling link capacity.
+
+    Returns ``(lanes_per_dir, was_dirty_or_missing, was_two_way_halved)``.
+    """
+    raw_oneway = edge_data.get("oneway", None)
+    is_two_way = (
+        raw_oneway is False
+        or (isinstance(raw_oneway, str) and raw_oneway.strip().lower() in ("false", "no", "0"))
+    )
+
+    if is_two_way:
+        raw_rev = edge_data.get("reversed", False)
+        is_rev = (
+            raw_rev is True
+            or (isinstance(raw_rev, str) and raw_rev.strip().lower() in ("true", "yes", "1"))
+        )
+        dir_key = "lanes:backward" if is_rev else "lanes:forward"
+        if edge_data.get(dir_key) is not None:
+            lanes, dirty = _parse_lanes(edge_data.get(dir_key), default=default)
+            return lanes, dirty, False
+
+    raw_lanes = edge_data.get("lanes", None)
+    lanes, dirty = _parse_lanes(raw_lanes, default=default)
+    if is_two_way and raw_lanes is not None and lanes >= 2:
+        return max(1, lanes // 2), dirty, True
+    return lanes, dirty, False
+
+
 def _parse_maxspeed(
     raw: Any,
     default_mps: float = 13.89,
@@ -165,7 +200,16 @@ def _classify_node(
 ) -> NodeType:
     """Determine node type from OSM tags and undirected graph topology."""
     if node in boundary_nodes:
-        return NodeType.ORIGIN  # boundary nodes act as origins/destinations
+        # Pure one-way exit stubs (in > 0, out == 0) are DESTINATION sinks,
+        # never ORIGIN entries (avoids fabricating contraflow entry links).
+        if (
+            hasattr(G, "in_degree")
+            and hasattr(G, "out_degree")
+            and G.in_degree(node) > 0
+            and G.out_degree(node) == 0
+        ):
+            return NodeType.DESTINATION
+        return NodeType.ORIGIN  # pure entries and two-way boundary nodes
 
     data = G.nodes[node]
     if signal_tags is None:
@@ -353,7 +397,9 @@ def from_osm_graph(
     node_outbound: dict[NodeID, list[LinkID]] = {}
 
     self_loops_removed = 0
+    boundary_bypass_removed = 0
     missing_lanes_edges = 0
+    two_way_lanes_halved = 0
     missing_maxspeed_edges = 0
     dirty_tag_edges = 0
     short_edges_clamped = 0
@@ -366,7 +412,7 @@ def from_osm_graph(
         from_nid = osm_to_nid[u]
         to_nid = osm_to_nid[v]
 
-        # Route edges terminating at a boundary ORIGIN to a dedicated DESTINATION node
+        # Route edges terminating at a two-way boundary ORIGIN to a paired DESTINATION node
         actual_to = to_nid
         if net.nodes[to_nid].node_type == NodeType.ORIGIN:
             dest_nid = NodeID(int(to_nid) + boundary_dest_offset)
@@ -376,10 +422,20 @@ def from_osm_graph(
                 dest_to_base[dest_nid] = to_nid
             actual_to = dest_nid
 
+        # Drop direct ORIGIN -> DESTINATION boundary bypass links (skip all junctions)
+        if (
+            net.nodes[from_nid].node_type == NodeType.ORIGIN
+            and net.nodes[actual_to].node_type == NodeType.DESTINATION
+        ):
+            boundary_bypass_removed += 1
+            continue
+
         raw_lanes = edge_data.get("lanes", None)
         if raw_lanes is None:
             missing_lanes_edges += 1
-        lanes, lanes_dirty = _parse_lanes(raw_lanes, default=1)
+        lanes, lanes_dirty, was_halved = _parse_edge_lanes(edge_data, default=1)
+        if was_halved:
+            two_way_lanes_halved += 1
 
         raw_maxspeed = edge_data.get("maxspeed", None)
         if raw_maxspeed is None:
@@ -426,45 +482,9 @@ def from_osm_graph(
         node_inbound.setdefault(actual_to, []).append(lid)
         node_outbound.setdefault(from_nid, []).append(lid)
 
-    # --- 3b. Synthesize reverse entry link for inbound-only boundary origins ---
-    for osm_node in boundary_nodes:
-        if osm_node not in osm_to_nid:
-            continue
-        nid = osm_to_nid[osm_node]
-        if nid not in net.nodes or net.nodes[nid].node_type != NodeType.ORIGIN:
-            continue
-        if node_outbound.get(nid):
-            continue
-
-        dest_nid = NodeID(int(nid) + boundary_dest_offset)
-        inbound_links = [
-            net.links[lid] for lid in node_inbound.get(dest_nid, [])
-        ]
-        if not inbound_links:
-            continue
-
-        in_link = inbound_links[0]
-        target_nid = in_link.from_node
-        ref_cell = in_link.cells[0]
-        total_len = sum(c.length for c in in_link.cells)
-        lid = LinkID(link_counter)
-        link_counter += 1
-        net.add_link(
-            lid,
-            from_node=nid,
-            to_node=target_nid,
-            length=total_len,
-            lanes=ref_cell.lanes,
-            n_cells=len(in_link.cells),
-            free_flow_speed=ref_cell.free_flow_speed,
-            wave_speed=ref_cell.wave_speed,
-            jam_density=ref_cell.jam_density,
-            capacity=ref_cell.capacity,
-        )
-        node_outbound.setdefault(nid, []).append(lid)
-        node_inbound.setdefault(target_nid, []).append(lid)
-
     # --- 4. Generate movements (exact turn_ratio sum == 1.0) & relative-angle phases ---
+    dead_ends_converted_to_sink = 0
+    single_phase_downgraded = 0
     for node_id, node in net.nodes.items():
         if node.node_type not in (NodeType.SIGNALIZED, NodeType.UNSIGNALIZED):
             continue
@@ -472,7 +492,11 @@ def from_osm_graph(
         inbound = node_inbound.get(node_id, [])
         outbound = node_outbound.get(node_id, [])
         if not inbound or not outbound:
-            if node.node_type == NodeType.SIGNALIZED:
+            if inbound and not outbound:
+                # Convert interior dead-end with inbound links into a clean sink
+                node.node_type = NodeType.DESTINATION
+                dead_ends_converted_to_sink += 1
+            elif node.node_type == NodeType.SIGNALIZED:
                 node.node_type = NodeType.UNSIGNALIZED
             continue
 
@@ -527,12 +551,10 @@ def from_osm_graph(
             if group_a_movs and group_b_movs:
                 net.add_phase(node_id, group_a_movs)
                 net.add_phase(node_id, group_b_movs)
-            elif group_a_movs:
-                net.add_phase(node_id, group_a_movs)
-            elif group_b_movs:
-                net.add_phase(node_id, group_b_movs)
             else:
+                # Only one approach axis present (no cross-street conflict): keep unsignalized
                 node.node_type = NodeType.UNSIGNALIZED
+                single_phase_downgraded += 1
 
     # --- 5. Prune orphan nodes so net.validate() stays strictly clean ---
     connected_nodes: set[NodeID] = set()
@@ -556,8 +578,12 @@ def from_osm_graph(
             "consolidated_nodes": consolidated_nodes,
             "consolidated_edges": consolidated_edges,
             "self_loops_removed": self_loops_removed,
+            "boundary_bypass_removed": boundary_bypass_removed,
             "orphan_nodes_removed": len(orphan_nids),
+            "dead_ends_converted_to_sink": dead_ends_converted_to_sink,
+            "single_phase_downgraded": single_phase_downgraded,
             "missing_lanes_edges": missing_lanes_edges,
+            "two_way_lanes_halved": two_way_lanes_halved,
             "missing_maxspeed_edges": missing_maxspeed_edges,
             "dirty_tag_edges": dirty_tag_edges,
             "short_edges_cfl_clamped": short_edges_clamped,
