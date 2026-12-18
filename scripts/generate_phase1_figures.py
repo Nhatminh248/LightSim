@@ -33,7 +33,7 @@ from scripts.plot_style import (
 REPO_ROOT = Path(__file__).resolve().parents[1]
 RESULTS_ROOT = REPO_ROOT / "results" / "phase1"
 FIG_DIR = RESULTS_ROOT / "figures"
-DEFAULT_LATEX_FIG_DIR = REPO_ROOT.parent / "latex_rp" / "figures" / "04-experiments"
+DEFAULT_LATEX_FIG_DIR = REPO_ROOT.parent / "latex_rp_en" / "figures" / "04-experiments"
 
 
 def _load_json(path: Path) -> dict[str, Any]:
@@ -368,6 +368,117 @@ def fig_mixed_1d_diagnostics(out_dir: Path) -> Path:
     return save_figure_pdf(fig, out_dir / "fig_mixed_1d_diagnostics.pdf")
 
 
+def fig_cologne_validation_and_speed(out_dir: Path) -> Path:
+    col = _load_json(RESULTS_ROOT / "cologne" / "cologne_benchmark_results.json")
+    scens = ("cologne1", "cologne3", "cologne8")
+    ctrl_order = ("MaxPressure", "FixedTime", "SOTL")
+    ctrl_short = {"MaxPressure": "MP", "FixedTime": "FT", "SOTL": "SOTL"}
+
+    apply_thesis_style()
+    fig, (ax1, ax2) = plt.subplots(
+        1, 2, figsize=(11.2, 4.2), gridspec_kw={"width_ratios": [1.35, 1.0]}
+    )
+
+    # Panel (a): Real-city System TTS & controller ranking (3 cities x 3 controllers)
+    positions: list[float] = []
+    x_labels: list[str] = []
+    ls_tts: list[float] = []
+    su_tts: list[float] = []
+    city_centers: list[tuple[float, str, str]] = []
+
+    cursor = 0.0
+    for s_idx, scen in enumerate(scens):
+        sdata = col["scenarios"][scen]
+        by_c = {r["controller"]: r for r in sdata["controllers"]}
+        gehs = [by_c[c]["geh_throughput"] for c in ctrl_order]
+        g_txt = f"GEH: {min(gehs):.2f}\u2013{max(gehs):.2f}"
+        n_sig = sdata["adapter_summary"]["n_signalized"]
+        city_centers.append((cursor + 1.0, f"{scen} ({n_sig} sig.)", g_txt))
+
+        for c in ctrl_order:
+            positions.append(cursor)
+            x_labels.append(ctrl_short[c])
+            ls_tts.append(by_c[c]["lightsim"]["tts_veh_h_mean"])
+            su_tts.append(by_c[c]["sumo"]["tts_veh_h_mean"])
+            cursor += 1.0
+        if s_idx < len(scens) - 1:
+            ax1.axvline(cursor - 0.15, color="#CBD2D9", linestyle="--", linewidth=0.9)
+            cursor += 0.7
+
+    x = np.array(positions)
+    w = 0.36
+    ax1.bar(x - w / 2, ls_tts, w, label="LightSim (Zero-Tuning CTM)", **bar_style(0))
+    ax1.bar(x + w / 2, su_tts, w, label="SUMO 1.28.0 (Krauss, 5 seeds)", **bar_style(2))
+
+    ax1.set_yscale("log")
+    ax1.set_ylim(8.0, 1200.0)
+    ax1.set_xticks(x)
+    ax1.set_xticklabels(x_labels, fontsize=8.5)
+    ax1.set_ylabel("System TTS (veh-h, log scale; lower = better)")
+    ax1.set_title(r"(a) Cologne TTS Ranking ($\rho=1.00, \tau=1.00$ across all 3 cities)")
+    ax1.legend(loc="upper center", ncol=2, fontsize=7.9)
+
+    for cx, title_txt, geh_txt in city_centers:
+        ax1.text(
+            cx, 540.0, f"{title_txt}\n{geh_txt}",
+            ha="center", va="top", fontsize=7.5, color=INK,
+            bbox=dict(boxstyle="round,pad=0.22", facecolor=WHITE, edgecolor="#CBD2D9", alpha=0.94),
+        )
+
+    # Panel (b): Episode wall-clock runtime (3,600 s) & TraCI speedup
+    x2 = np.arange(len(scens))
+    w2 = 0.25
+    ls_wall_ms = []
+    cli_wall_ms = []
+    traci_wall_ms = []
+    speedups = []
+    scen_labels = []
+    for scen in scens:
+        sdata = col["scenarios"][scen]
+        by_c = {r["controller"]: r for r in sdata["controllers"]}
+        ls_w = by_c["MaxPressure"]["lightsim"]["wall_s_mean"] * 1000.0
+        cli_w = by_c["FixedTime"]["sumo"]["wall_s_mean"] * 1000.0
+        traci_w = by_c["MaxPressure"]["sumo"]["wall_s_mean"] * 1000.0
+        ls_wall_ms.append(ls_w)
+        cli_wall_ms.append(cli_w)
+        traci_wall_ms.append(traci_w)
+        speedups.append(by_c["MaxPressure"]["speedup_vs_sumo_traci"])
+        nc = sdata["adapter_summary"]["n_cells"]
+        ns = sdata["adapter_summary"]["n_signalized"]
+        scen_labels.append(f"{scen}\n({ns} sig, {nc}c)")
+
+    b_ls = ax2.bar(x2 - w2, ls_wall_ms, w2, label="LightSim (in-proc MP)", **bar_style(0))
+    b_cli = ax2.bar(x2, cli_wall_ms, w2, label="SUMO CLI (FT, no IPC)", **bar_style(2))
+    b_tr = ax2.bar(x2 + w2, traci_wall_ms, w2, label="SUMO + TraCI (MP)", **bar_style(1))
+
+    for bar, val in zip(b_ls, ls_wall_ms):
+        ax2.text(
+            bar.get_x() + bar.get_width() / 2, val * 1.14, f"{val:.0f}",
+            ha="center", va="bottom", fontsize=7.5, color=INK,
+        )
+    for bar, val in zip(b_cli, cli_wall_ms):
+        ax2.text(
+            bar.get_x() + bar.get_width() / 2, val * 1.14, f"{val:.0f}",
+            ha="center", va="bottom", fontsize=7.5, color=INK,
+        )
+    for bar, val, sp in zip(b_tr, traci_wall_ms, speedups):
+        ax2.text(
+            bar.get_x() + bar.get_width() / 2, val * 1.14, f"{val:.0f}\n({sp:.1f}x)",
+            ha="center", va="bottom", fontsize=7.5, fontweight="bold", color=RED,
+        )
+
+    ax2.set_yscale("log")
+    ax2.set_ylim(50.0, 14000.0)
+    ax2.set_xticks(x2)
+    ax2.set_xticklabels(scen_labels, fontsize=8.5)
+    ax2.set_ylabel("Wall-Clock Time per 3,600 s Episode (ms, log)")
+    ax2.set_title("(b) Real-City Episode Latency & TraCI Speedup")
+    ax2.legend(loc="upper left", fontsize=7.8)
+
+    fig.tight_layout()
+    return save_figure_pdf(fig, out_dir / "fig_cologne_validation_and_speed.pdf")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Generate all Phase 1 vector PDF figures.")
     parser.add_argument("--out-dir", type=Path, default=FIG_DIR)
@@ -388,6 +499,8 @@ def main() -> None:
         generated.append(fig_sumo_validation(out_dir))
     if (RESULTS_ROOT / "mixed" / "mixed_minimal_results.json").exists():
         generated.append(fig_mixed_1d_diagnostics(out_dir))
+    if (RESULTS_ROOT / "cologne" / "cologne_benchmark_results.json").exists():
+        generated.append(fig_cologne_validation_and_speed(out_dir))
 
     # Also include OSM figures generated by prepare_osm_demo.py when syncing to LaTeX
     for extra in ("fig_osm_etl_topology.pdf", "fig_osm_demo_kpi.pdf"):
