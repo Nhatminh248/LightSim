@@ -97,20 +97,20 @@ def fig_audit_fd_and_grid4x4(out_dir: Path) -> Path:
         if "FixedTime" in sr["controller"]:
             ax2.axhline(
                 sr["total_exited"], color=SLATE, linestyle="--", linewidth=1.3,
-                label=f"SUMO FixedTime ({sr['total_exited']:.0f})"
+                label=f"Upstream SUMO 2x-bug FT ({sr['total_exited']:.0f})"
             )
         elif "MaxPressure" in sr["controller"]:
             ax2.axhline(
                 sr["total_exited"], color=AMBER, linestyle="-.", linewidth=1.3,
-                label=f"SUMO MaxPressure ({sr['total_exited']:.0f})"
+                label=f"Upstream SUMO 2x-bug MP ({sr['total_exited']:.0f})"
             )
 
     ax2.set_xticks(x)
     ax2.set_xticklabels(labels, rotation=24, ha="right", fontsize=8)
     ax2.set_ylabel("Total Exited Vehicles (veh / 3600 s)")
-    ax2.set_title("(b) Grid-4x4 Audit Impact (v0.2.0 vs. v0.2.1 vs. SUMO)")
-    ax2.set_ylim(0, max(max(unp), max(pat)) * 1.24)
-    ax2.legend(loc="upper right", fontsize=7.5, ncol=2)
+    ax2.set_title("(b) Grid-4x4 Audit Impact (v0.2.0 vs. v0.2.1 vs. Upstream 2x SUMO)")
+    ax2.set_ylim(0, max(max(unp), max(pat)) * 1.28)
+    ax2.legend(loc="upper right", fontsize=7.0, ncol=2)
 
     fig.tight_layout()
     return save_figure_pdf(fig, out_dir / "fig_audit_fd_and_grid4x4.pdf")

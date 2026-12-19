@@ -29,7 +29,7 @@ import numpy as np
 import osmnx as ox
 
 from lightsim.core.engine import SimulationEngine
-from lightsim.core.mixed_traffic import compute_mixed_fd
+from lightsim.core.mixed_traffic import apply_mixed_traffic_fd, compute_mixed_fd
 from lightsim.core.signal import (
     EfficientMaxPressureController,
     FixedTimeController,
@@ -148,9 +148,19 @@ def _run_controller_benchmark(
             dt=dt,
             consolidate_tolerance=consolidate_tolerance,
         )
-        for node in net.nodes.values():
-            for phase in node.phases:
-                phase.lost_time = fd.tau_lost_eff
+        if alpha_mc > 0.0:
+            # Override raw OSM car maxspeed tags uniformly with Eq. (3.4) mixed FD
+            # while preserving cell lengths and phase lost-time alignment.
+            apply_mixed_traffic_fd(
+                net,
+                alpha_mc=alpha_mc,
+                mode="dual_factor",
+                apply_lost_time=True,
+            )
+        else:
+            for node in net.nodes.values():
+                for phase in node.phases:
+                    phase.lost_time = fd.tau_lost_eff
 
         assert net.validate() == [], f"Validation failed at alpha={alpha_mc}: {net.validate()}"
         demand = generate_demand(net, rate=demand_rate)
@@ -169,11 +179,22 @@ def _run_controller_benchmark(
         if recorder is not None:
             recorder.capture()
         tts_veh_s = 0.0
+        vmt_veh_m = 0.0
         for _ in range(steps):
             engine.step()
             tts_veh_s += float(
                 engine.get_total_vehicles() + engine.demand_manager.get_total_virtual_queue()
             )
+            # Exact macroscopic vehicle-meters traveled (Edie VMT) across intra-link,
+            # intersection movement, and sink outflows (immune to F1 static-FD bias).
+            vmt_veh_m += float(
+                (engine.flow_model._intra_flow[engine._has_ds] * engine.net.length[engine._has_ds]).sum()
+            )
+            if engine.net.n_movements > 0:
+                vmt_veh_m += float(
+                    (engine.flow_model._movement_flow * engine.net.length[engine.net.mov_from_cell]).sum()
+                )
+            vmt_veh_m += float((engine._sink_flow * engine.net.length).sum())
             if recorder is not None:
                 recorder.capture()
         wall_s = time.perf_counter() - t0
@@ -185,14 +206,8 @@ def _run_controller_benchmark(
         clamped = float(engine.state.total_clamped)
         mass_err = abs(total_gen - (vq + in_net + exited))
 
-        # Length-weighted average link speed across the network (m/s)
-        total_len = 0.0
-        weighted_speed = 0.0
-        for lid, link in net.links.items():
-            llen = sum(c.length for c in link.cells)
-            total_len += llen
-            weighted_speed += engine.get_link_speed(lid) * llen
-        avg_speed_mps = weighted_speed / max(total_len, 1e-9)
+        # Edie space-mean speed: Total VMT / System TTS (m/s), reflecting signal stops & queues
+        space_mean_speed_mps = vmt_veh_m / max(tts_veh_s, 1e-9)
 
         assert clamped == 0.0, f"Unexpected density clamping in OSM demo ({name}): {clamped}"
         assert mass_err < 1e-10, f"Mass conservation drift in OSM demo ({name}): {mass_err}"
@@ -205,7 +220,9 @@ def _run_controller_benchmark(
             "virtual_queue": round(vq, 4),
             "residual_load": round(in_net + vq, 4),
             "tts_veh_h": round(tts_veh_s / 3600.0, 4),
-            "avg_speed_mps": round(avg_speed_mps, 4),
+            "vmt_veh_km": round(vmt_veh_m / 1000.0, 4),
+            "space_mean_speed_mps": round(space_mean_speed_mps, 4),
+            "avg_speed_mps": round(space_mean_speed_mps, 4),
             "total_clamped": clamped,
             "mass_conservation_error": mass_err,
             "wall_ms": round(wall_s * 1000.0, 2),
